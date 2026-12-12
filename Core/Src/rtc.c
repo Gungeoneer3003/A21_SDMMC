@@ -13,16 +13,15 @@
 #define RTC_SYNC_PRESCALER 255U
 
 static const char *const days[] =
-{
-    "Err",
-    "Mon",
-    "Tue",
-    "Wed",
-    "Thu",
-    "Fri",
-    "Sat",
-    "Sun"
-};
+    {
+        "Err",
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"};
 
 // BCD <-> Decimal helper functions
 static uint8_t BCD_to_Decimal(uint8_t bcd)
@@ -40,6 +39,25 @@ static uint8_t Decimal_to_BCD(uint8_t decimal)
 // RTC functions //
 ///////////////////
 
+// Wait helper function
+static bool RTC_waitForFlag(volatile uint32_t *reg,
+                            uint32_t mask,
+                            uint32_t timeout_ms)
+{
+    uint32_t start = DWT->CYCCNT;
+
+    while (!(*reg & mask))
+    {
+        if ((uint32_t)(DWT->CYCCNT - start) >=
+            timeout_ms * CYCLES_PER_MS)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // Set up the clock, set the time, and start it
 bool RTC_init(void)
 {
@@ -53,28 +71,17 @@ bool RTC_init(void)
     PWR->CR1 |= PWR_CR1_DBP;
 
     // Wait until DBP is set
-    uint32_t start = DWT->CYCCNT;
-
-    while (!(PWR->CR1 & PWR_CR1_DBP))
+    if (!RTC_waitForFlag(&PWR->CR1, PWR_CR1_DBP, DBP_TIMEOUT_MS))
     {
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            DBP_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            return false;
-        }
+        return false;
     }
 
     RCC->BDCR |= RCC_BDCR_LSEON;
 
     // Wait for oscillator readiness
-    start = DWT->CYCCNT;
-    while (!(RCC->BDCR & RCC_BDCR_LSERDY))
+    if (!RTC_waitForFlag(&RCC->BDCR, RCC_BDCR_LSERDY, LSE_TIMEOUT_MS))
     {
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            LSE_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            return false;
-        }
+        return false;
     }
 
     // Select LSE using RTCSEL (01)
@@ -98,21 +105,14 @@ bool RTC_init(void)
     RTC->WPR = 0x53;
 
     RTC->ISR |= RTC_ISR_INIT;
-    start = DWT->CYCCNT;
 
-    // Check timeout
     // On timeout, clear INIT,
     // restore write protection and return false
-    while (!(RTC->ISR & RTC_ISR_INITF))
+    if (!RTC_waitForFlag(&RTC->ISR, RTC_ISR_INITF, RTC_INIT_TIMEOUT_MS))
     {
-
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            RTC->ISR &= ~RTC_ISR_INIT;
-            RTC->WPR = 0xFF;
-            return false;
-        }
+        RTC->ISR &= ~RTC_ISR_INIT;
+        RTC->WPR = 0xFF;
+        return false;
     }
 
     // Configure prescalers
@@ -133,16 +133,10 @@ bool RTC_init(void)
     RTC->ISR &= ~RTC_ISR_INIT;
 
     // Wait for shadow register synchronization
-    start = DWT->CYCCNT;
-
-    while (!(RTC->ISR & RTC_ISR_RSF))
+    if (!RTC_waitForFlag(&RTC->ISR, RTC_ISR_RSF, RTC_INIT_TIMEOUT_MS))
     {
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            RTC->WPR = 0xFF;
-            return false;
-        }
+        RTC->WPR = 0xFF;
+        return false;
     }
 
     // Restore RTC register write protection
@@ -197,19 +191,13 @@ bool RTC_setDemoTime(void)
 
     // Reuse INITF waiting loop
     // including timeout and failure cleanup
-    uint32_t start = DWT->CYCCNT;
-    while (!(RTC->ISR & RTC_ISR_INITF))
+    if (!RTC_waitForFlag(&RTC->ISR, RTC_ISR_INITF,
+                         RTC_INIT_TIMEOUT_MS))
     {
-
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            RTC->ISR &= ~RTC_ISR_INIT;
-            RTC->WPR = 0xFF;
-            return false;
-        }
+        RTC->ISR &= ~RTC_ISR_INIT;
+        RTC->WPR = 0xFF;
+        return false;
     }
-
     // Preserve hours, set minutes and seconds
     RTC->TR = hour | 0x00005955;
 
@@ -217,19 +205,14 @@ bool RTC_setDemoTime(void)
 
     // Reuse INITF waiting loop
     // including timeout and failure cleanup
-    start = DWT->CYCCNT;
-    while (!(RTC->ISR & RTC_ISR_RSF))
+    if (!RTC_waitForFlag(&RTC->ISR, RTC_ISR_RSF,
+                         RTC_INIT_TIMEOUT_MS))
     {
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            RTC->WPR = 0xFF;
-            return false;
-        }
+        RTC->WPR = 0xFF;
+        return false;
     }
 
     RTC->WPR = 0xFF;
-
     return true;
 }
 
@@ -250,15 +233,10 @@ bool RTC_setAlarm(alarmTime alarm)
     // Disable Alarm A and its interrupt
     RTC->CR &= ~(RTC_CR_ALRAE | RTC_CR_ALRAIE);
 
-    uint32_t start = DWT->CYCCNT;
-    while (!(RTC->ISR & RTC_ISR_ALRAWF))
+    if (!RTC_waitForFlag(&RTC->ISR, RTC_ISR_ALRAWF, RTC_INIT_TIMEOUT_MS))
     {
-        if ((uint32_t)(DWT->CYCCNT - start) >=
-            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
-        {
-            RTC->WPR = 0xFF;
-            return false;
-        }
+        RTC->WPR = 0xFF;
+        return false;
     }
 
     // Configure weekday and alarm time
@@ -283,8 +261,6 @@ bool RTC_setAlarm(alarmTime alarm)
     return true;
 }
 
-
-
 char *RTC_getAlarm(void)
 {
     static char alarmString[13];
@@ -292,6 +268,10 @@ char *RTC_getAlarm(void)
     uint32_t alarm = RTC->ALRMAR;
 
     uint8_t weekday = (alarm >> 24) & 0x0F;
+    if (weekday > 7)
+    {
+        weekday = 0;
+    }
 
     uint8_t hours =
         BCD_to_Decimal((alarm >> 16) & 0x3F);
@@ -306,11 +286,11 @@ char *RTC_getAlarm(void)
 
     // Format the string
     snprintf(alarmString, sizeof(alarmString),
-         "%s %02u:%02u:%02u",
-         days[weekday],
-         (unsigned)hours,
-         (unsigned)minutes,
-         (unsigned)seconds);
+             "%s %02u:%02u:%02u",
+             days[weekday],
+             (unsigned)hours,
+             (unsigned)minutes,
+             (unsigned)seconds);
 
     return alarmString;
 }
