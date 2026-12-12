@@ -25,6 +25,17 @@
 #define CPU_FREQ_HZ 4000000U
 #define MOTION_TIMEOUT (5U * CPU_FREQ_HZ)
 #define MUSIC_DURATION (5U * CPU_FREQ_HZ)
+#define LONG_PRESS_CYCLES 4000000U
+#define DEBOUNCE_CYCLES   200000U
+#define ALARM_COUNT (sizeof(alarms) / sizeof(alarms[0]))
+
+const alarmTime alarms[] = {
+    {4, 14, 0, 0},
+    {4, 14, 0, 5},
+    {5, 14, 0, 0},
+    {5, 14, 0, 5}
+};
+
 
 // Function Prototypes
 int main(void);
@@ -57,6 +68,15 @@ int main(void)
 		LCD_print("RTC INIT FAILED", FIRST);
 	}
 
+	GPIOA->BSRR = (1U << 21); // Turn LED off
+
+	uint8_t selectedAlarm = 0;
+	const alarmTime *alarm = &alarms[selectedAlarm];
+	if (!RTC_setAlarm(*alarm))
+	{
+		LCD_print("ALARM ERROR", FIRST);
+	}
+
 	bool recentMotion = false;
 	bool playingMusic = false;
 	bool previousButton = false;
@@ -64,11 +84,13 @@ int main(void)
 	uint32_t lastMotion = 0;
 	uint32_t musicStart = 0;
 	uint32_t lastTime = UINT32_MAX;
+	uint32_t buttonStart = 0;
+	uint32_t pressDuration = 0;
 
 	while (true)
 	{
 		// Section A: Detect and act on motion
-		uint32_t now = DWT->CYCCNT;
+		uint32_t now = RTC_getCycle();
 		if (GPIOB->IDR & (1U << 0))
 		{
 			lastMotion = now;
@@ -81,12 +103,37 @@ int main(void)
 			recentMotion = false;
 		}
 
-		// Section B: Demo Reset
+
+		// Section B: 
 		bool buttonPressed = !(GPIOC->IDR & (1U << 13));
+
+		// Button has just been pressed
 		if (buttonPressed && !previousButton)
 		{
-			RTC_setDemoTime();
+			buttonStart = RTC_getCycle();
 		}
+
+		// Button has just been released
+		if (!buttonPressed && previousButton)
+		{
+			pressDuration = RTC_getCycle() - buttonStart;
+
+			if (pressDuration >= LONG_PRESS_CYCLES)
+			{
+				RTC_setDemoTime();
+			}
+			else if (pressDuration >= DEBOUNCE_CYCLES)
+			{
+				selectedAlarm = (selectedAlarm + 1) % ALARM_COUNT;
+				alarm = &alarms[selectedAlarm];
+
+				if (!RTC_setAlarm(*alarm))
+				{
+					LCD_print("ALARM ERROR", FIRST);
+				}
+			}
+		}
+
 		previousButton = buttonPressed;
 
 		// Section C: Displaying time and check
@@ -98,8 +145,7 @@ int main(void)
 			lastTime = currentTime;
 
 			LCD_print(RTC_getTime(), FIRST);
-
-			LCD_print(recentMotion ? "Motion: YES" : "Motion: NO ", SECOND);
+			LCD_print(RTC_getAlarm(), SECOND);
 
 			// Check whether minutes and seconds are zero
 			bool onTheHour =
@@ -126,6 +172,9 @@ int main(void)
 
 			playingMusic = false;
 		}
+
+		// Section E: Check the RTC alarm
+		RTC_checkAlarm();
 	}
 
 	// uint32_t randNum = RNG_getNumber();

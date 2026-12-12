@@ -12,6 +12,35 @@
 #define RTC_ASYNC_PRESCALER 127U
 #define RTC_SYNC_PRESCALER 255U
 
+static const char *const days[] =
+{
+    "Err",
+    "Mon",
+    "Tue",
+    "Wed",
+    "Thu",
+    "Fri",
+    "Sat",
+    "Sun"
+};
+
+// BCD <-> Decimal helper functions
+static uint8_t BCD_to_Decimal(uint8_t bcd)
+{
+    return ((bcd >> 4) * 10) + (bcd & 0x0F);
+}
+
+static uint8_t Decimal_to_BCD(uint8_t decimal)
+{
+    return ((decimal / 10) << 4) |
+           (decimal % 10);
+}
+
+///////////////////
+// RTC functions //
+///////////////////
+
+// Set up the clock, set the time, and start it
 bool RTC_init(void)
 {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -23,7 +52,7 @@ bool RTC_init(void)
     // Enable backup domain write access
     PWR->CR1 |= PWR_CR1_DBP;
 
-    // TODO: Wait until DBP is set
+    // Wait until DBP is set
     uint32_t start = DWT->CYCCNT;
 
     while (!(PWR->CR1 & PWR_CR1_DBP))
@@ -121,28 +150,31 @@ bool RTC_init(void)
     return true;
 }
 
-static uint8_t BCD_to_Decimal(uint8_t bcd)
+// Get the time for displaying it
+char *RTC_getTime(void)
 {
-    return ((bcd >> 4) * 10) + (bcd & 0x0F);
-}
+    static char timeString[13];
 
-char* RTC_getTime(void) {
-    static char timeString[9];
-
+    // Extract the register values
     uint32_t time = RTC->TR;
+    uint32_t date = RTC->DR;
+
+    // Get the weekday
+    uint8_t weekday = (date >> 13) & 0x07;
 
     // Extract and convert BCD fields
     uint8_t hours = BCD_to_Decimal((time >> 16) & 0x3F);
 
-    // TODO: Extract and convert minutes
+    // Extract and convert minutes
     uint8_t minutes = BCD_to_Decimal((time >> 8) & 0x7F);
 
-    // TODO: Extract and convert seconds
+    // Extract and convert seconds
     uint8_t seconds = BCD_to_Decimal((time) & 0x7F);
 
     // Format the string
     snprintf(timeString, sizeof(timeString),
-             "%02u:%02u:%02u",
+             "%s %02u:%02u:%02u",
+             days[weekday],
              (unsigned)hours,
              (unsigned)minutes,
              (unsigned)seconds);
@@ -150,7 +182,8 @@ char* RTC_getTime(void) {
     return timeString;
 }
 
-
+// A function that sets the time to the time 5 seconds before the hour
+// This should help for demo purposes
 bool RTC_setDemoTime(void)
 {
     // Preserve the current hour
@@ -198,4 +231,103 @@ bool RTC_setDemoTime(void)
     RTC->WPR = 0xFF;
 
     return true;
+}
+
+bool RTC_setAlarm(alarmTime alarm)
+{
+    // Validate parameter ranges
+    if (
+        alarm.weekday < 1 || alarm.weekday > 7 ||
+        alarm.hours > 23 ||
+        alarm.minutes > 59 ||
+        alarm.seconds > 59)
+        return false;
+
+    // Disable RTC register write protection
+    RTC->WPR = 0xCA;
+    RTC->WPR = 0x53;
+
+    // Disable Alarm A and its interrupt
+    RTC->CR &= ~(RTC_CR_ALRAE | RTC_CR_ALRAIE);
+
+    uint32_t start = DWT->CYCCNT;
+    while (!(RTC->ISR & RTC_ISR_ALRAWF))
+    {
+        if ((uint32_t)(DWT->CYCCNT - start) >=
+            RTC_INIT_TIMEOUT_MS * CYCLES_PER_MS)
+        {
+            RTC->WPR = 0xFF;
+            return false;
+        }
+    }
+
+    // Configure weekday and alarm time
+    RTC->ALRMAR =
+        RTC_ALRMAR_WDSEL |
+        ((uint32_t)alarm.weekday << 24) |
+        ((uint32_t)Decimal_to_BCD(alarm.hours) << 16) |
+        ((uint32_t)Decimal_to_BCD(alarm.minutes) << 8) |
+        ((uint32_t)Decimal_to_BCD(alarm.seconds) << 0);
+
+    // Do not compare subseconds
+    RTC->ALRMASSR = 0;
+
+    // Clear previous alarm flag
+    RTC->ISR &= ~RTC_ISR_ALRAF;
+
+    // Enable Alarm A
+    RTC->CR |= RTC_CR_ALRAE;
+
+    RTC->WPR = 0xFF;
+
+    return true;
+}
+
+
+
+char *RTC_getAlarm(void)
+{
+    static char alarmString[13];
+
+    uint32_t alarm = RTC->ALRMAR;
+
+    uint8_t weekday = (alarm >> 24) & 0x0F;
+
+    uint8_t hours =
+        BCD_to_Decimal((alarm >> 16) & 0x3F);
+
+    // Extract minutes
+    uint8_t minutes =
+        BCD_to_Decimal((alarm >> 8) & 0x7F);
+
+    // Extract seconds
+    uint8_t seconds =
+        BCD_to_Decimal((alarm >> 0) & 0x7F);
+
+    // Format the string
+    snprintf(alarmString, sizeof(alarmString),
+         "%s %02u:%02u:%02u",
+         days[weekday],
+         (unsigned)hours,
+         (unsigned)minutes,
+         (unsigned)seconds);
+
+    return alarmString;
+}
+
+void RTC_checkAlarm(void)
+{
+    if (RTC->ISR & RTC_ISR_ALRAF)
+    {
+        // Turn on onboard LED
+        GPIOA->BSRR = (1U << 5);
+
+        // Acknowledge alarm
+        RTC->ISR &= ~RTC_ISR_ALRAF;
+    }
+}
+
+uint32_t RTC_getCycle(void)
+{
+    return DWT->CYCCNT;
 }
