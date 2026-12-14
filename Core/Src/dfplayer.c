@@ -186,6 +186,15 @@ void DFPlayer_play(uint16_t filenum) {
     return;
 }
 
+void DFPlayer_playFolder(uint8_t folder, uint8_t track)
+{
+    uint16_t param = (folder << 8) | track;
+
+    // Send folder playback command
+    sendCommand(0x0F, param);
+    return;
+}
+
 void DFPlayer_stop(void) {
     sendCommand(0x16, 0x0000);
 

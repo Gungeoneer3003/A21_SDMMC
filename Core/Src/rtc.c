@@ -176,6 +176,16 @@ char *RTC_getTime(void)
     return timeString;
 }
 
+uint8_t RTC_getHour(void) {
+    // Extract the register values
+    uint32_t time = RTC->TR;
+    (void)RTC->DR;
+
+    uint8_t hours = BCD_to_Decimal((time >> 16) & 0x3F);
+
+    return hours;
+}
+
 // A function that sets the time to the time 5 seconds before the hour
 // This should help for demo purposes
 bool RTC_setDemoTime(void)

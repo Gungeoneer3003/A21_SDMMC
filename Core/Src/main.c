@@ -12,6 +12,7 @@
 #include "stm32l4xx_hal_gpio_ex.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "init.h"
 #include "keypad.h"
@@ -80,6 +81,8 @@ int main(void)
 	bool recentMotion = false;
 	bool playingMusic = false;
 	bool previousButton = false;
+
+	char rngString[17];
 
 	uint32_t lastMotion = 0;
 	uint32_t musicStart = 0;
@@ -156,8 +159,9 @@ int main(void)
 				// Generate a random track
 				uint32_t randNum = RNG_getNumber();
 				int choice = (randNum % AVAILABLE_SONGS) + 1;
+				uint8_t currentHour = RTC_getHour();
 
-				DFPlayer_play(choice);
+				DFPlayer_playFolder(currentHour + 1, choice);
 
 				musicStart = DWT->CYCCNT;
 				playingMusic = true;

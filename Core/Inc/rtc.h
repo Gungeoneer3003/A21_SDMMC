@@ -19,6 +19,6 @@ bool RTC_setAlarm(alarmTime alarm);
 void RTC_checkAlarm(void);
 uint32_t RTC_getCycle(void);
 char *RTC_getAlarm(void);
-
+uint8_t RTC_getHour(void);
 
 #endif 
