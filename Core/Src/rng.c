@@ -7,6 +7,7 @@
 #include "stm32l4xx_hal_gpio_ex.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define RNG_MAX_ATTEMPTS 1000U
 #define RNG_ERROR_MASK (RNG_SR_SECS | RNG_SR_SEIS \
@@ -54,4 +55,13 @@ uint32_t RNG_getNumber(void)
     // Read RNG->DR and validate the result
     uint32_t data = RNG->DR;
     return data;
+}
+
+char* RNG_getString(uint32_t randNum) {
+    static char rngString[17];
+
+    snprintf(rngString, sizeof(rngString),
+         			"RNG: -11lu", (unsigned long)randNum);
+
+    return rngString;
 }

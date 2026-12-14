@@ -26,6 +26,7 @@
 #define CPU_FREQ_HZ 4000000U
 #define MOTION_TIMEOUT (5U * CPU_FREQ_HZ)
 #define MUSIC_DURATION (5U * CPU_FREQ_HZ)
+#define CHOICE_DURATION (3U * CPU_FREQ_HZ)
 #define LONG_PRESS_CYCLES 4000000U
 #define DEBOUNCE_CYCLES   200000U
 #define ALARM_COUNT (sizeof(alarms) / sizeof(alarms[0]))
@@ -82,8 +83,7 @@ int main(void)
 	bool playingMusic = false;
 	bool previousButton = false;
 
-	char rngString[17];
-
+	uint32_t randNum = 0;
 	uint32_t lastMotion = 0;
 	uint32_t musicStart = 0;
 	uint32_t lastTime = UINT32_MAX;
@@ -148,7 +148,15 @@ int main(void)
 			lastTime = currentTime;
 
 			LCD_print(RTC_getTime(), FIRST);
-			LCD_print(RTC_getAlarm(), SECOND);
+
+			if (playingMusic &&
+				(uint32_t)(DWT->CYCCNT - musicStart) < CHOICE_DURATION) {
+				LCD_print(RNG_getString(randNum), SECOND);
+			}
+			else {
+				LCD_print(RTC_getAlarm(), SECOND);
+			}
+			
 
 			// Check whether minutes and seconds are zero
 			bool onTheHour =
@@ -157,7 +165,7 @@ int main(void)
 			if (onTheHour && recentMotion && !playingMusic)
 			{
 				// Generate a random track
-				uint32_t randNum = RNG_getNumber();
+				randNum = RNG_getNumber();
 				int choice = (randNum % AVAILABLE_SONGS) + 1;
 				uint8_t currentHour = RTC_getHour();
 
