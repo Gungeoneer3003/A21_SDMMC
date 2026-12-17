@@ -8,15 +8,106 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <stdlib.h>
+#include <stdbool.h>
+
+#define CPU_CLOCK_HZ 4000000U
+#define CPU_CYCLES_PER_MS (CPU_CLOCK_HZ / 1000U)
+#define SDMMC_KERNEL_CLK_HZ 48000000U
+#define SDMMC_PLL_N 24U
+#define SDMMC_INIT_CLK_HZ 400000U
+#define SDMMC_STARTUP_DELAY_MS 10U
+#define SDMMC_RESET_DELAY_MS 10U
+#define SDMMC_BLOCK_SIZE 512U
+#define SDMMC_INIT_CLKDIV 158U
+#define SDMMC_CMD_POLL_LIMIT 100000U
+
+#define SD_CMD8_VOLTAGE_27_36V (1U << 8U)
+#define SD_CMD8_CHECK_PATTERN 0xAAU
+#define SD_CMD8_ARGUMENT \
+    (SD_CMD8_VOLTAGE_27_36V | SD_CMD8_CHECK_PATTERN)
+#define SD_CMD8_RESPONSE_MASK 0xFFFU
+#define SD_CMD8_EXPECTED_RESPONSE SD_CMD8_ARGUMENT
+
+#define SD_R1_APP_CMD (1U << 5U)
+
+#define SD_ACMD41_HCS (1U << 30U)
+#define SD_ACMD41_VOLTAGE_MASK 0x00FF8000U
+#define SD_ACMD41_ARGUMENT \
+    (SD_ACMD41_HCS | SD_ACMD41_VOLTAGE_MASK)
+#define SD_OCR_READY (1U << 31U)
+#define SD_OCR_CCS (1U << 30U)
+
+#define SD_R6_RCA_Pos 16U
+#define SD_R6_ERROR_MASK 0xE000U
+
+#define SD_R1_STATE_Pos 9U
+#define SD_R1_STATE_MASK (0xFU << SD_R1_STATE_Pos)
+#define SD_R1_READY_FOR_DATA (1U << 8U)
+#define SD_STATE_TRANSFER 4U
+
+#define SD_INIT_RETRY_LIMIT 100U
+#define SD_INIT_RETRY_DELAY_MS 10U
+
+// For later refactoring:
+/*
+#define SDMMC_FIRST_PC_PIN  8U
+#define SDMMC_LAST_PC_PIN   12U
+#define SDMMC_CMD_PIN       2U
+#define SDMMC_AF            12U
+#define GPIO_MODE_AF        2U
+#define GPIO_FIELD_MASK     3U
+#define GPIO_AF_MASK        15U
+*/
+
+// Enum's
+typedef enum
+{
+    SD_CMD_GO_IDLE_STATE = 0,
+    SD_CMD_ALL_SEND_CID = 2,
+    SD_CMD_SEND_RELATIVE_ADDR = 3,
+    SD_CMD_SELECT_CARD = 7,
+    SD_CMD_SEND_IF_COND = 8,
+    SD_CMD_SEND_CSD = 9,
+    SD_CMD_SEND_STATUS = 13,
+    SD_CMD_SET_BLOCKLEN = 16,
+    SD_CMD_READ_SINGLE_BLOCK = 17,
+    SD_CMD_WRITE_BLOCK = 24,
+    SD_CMD_APP_CMD = 55
+} SD_Command_t;
+
+typedef enum
+{
+    SD_ACMD_SET_BUS_WIDTH = 6,
+    SD_ACMD_SEND_OP_COND = 41
+} SD_AppCommand_t;
+
+typedef enum
+{
+    SD_RESP_NONE = 0b00,
+    SD_RESP_SHORT = 0b01,
+    SD_RESP_LONG = 0b11
+} SD_Response_t;
 
 // Function Prototypes
 static void sdmmc_delay(uint32_t ms);
 static void sdmmc_gpio(void);
 static void sdmmc_clock(void);
 static void sdmmc_peripheral(void);
-static uint32_t sdmmc_sendCommand(uint8_t cmd,
-                                  uint32_t arg,
-                                  uint8_t response);
+static uint32_t sdmmc_sendCommand(
+    SD_Command_t cmd,
+    uint32_t arg,
+    SD_Response_t response);
+static void sdmmc_initCard(void);
+static bool sdmmc_initOperatingConditions(void);
+static bool sdmmc_checkStatus(uint32_t status,
+                              SD_Response_t response,
+                              bool checkCRC);
+static bool sdmmc_readBlock(uint32_t block,
+                            uint8_t *buffer);
+// Global variables
+static bool sdmmc_blockAddressing = false;
+static uint16_t sdmmc_rca = 0U;
 
 static void sdmmc_delay(uint32_t ms)
 {
@@ -24,14 +115,13 @@ static void sdmmc_delay(uint32_t ms)
     SysTick->CTRL = 0;
 
     // Configure reload value
-    SysTick->LOAD = (4000U * ms) - 1U;
+    SysTick->LOAD = (CPU_CYCLES_PER_MS * ms) - 1U;
 
     // Clear current counter value
     SysTick->VAL = 0;
 
     // Select processor clock and enable counter
-    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk
-                  | SysTick_CTRL_ENABLE_Msk;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
 
     // Wait until the counter reaches zero
     while (!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk))
@@ -50,8 +140,9 @@ static void sdmmc_gpio(void)
     RCC->AHB2ENR |= RCC_AHB2ENR_GPIODEN;
 
     // Configure MODER
-    uint32_t startMODER = GPIO_MODER_MODE8_Pos; 
-    for(uint32_t pos = startMODER, i = 0; i < 5; pos += 2U, i++) {
+    uint32_t startMODER = GPIO_MODER_MODE8_Pos;
+    for (uint32_t pos = startMODER, i = 0; i < 5; pos += 2U, i++)
+    {
         GPIOC->MODER &= ~(0x3U << pos);
         GPIOC->MODER |= (0b10 << pos);
     }
@@ -61,7 +152,8 @@ static void sdmmc_gpio(void)
 
     // Configure AFR
     uint32_t startAFR = GPIO_AFRH_AFSEL8_Pos;
-    for(uint32_t pos = startAFR, i = 0; i < 5; pos += 4U, i++) {
+    for (uint32_t pos = startAFR, i = 0; i < 5; pos += 4U, i++)
+    {
         GPIOC->AFR[1] &= ~(0xFU << pos);
         GPIOC->AFR[1] |= (GPIO_AF12_SDMMC1 << pos);
     }
@@ -71,32 +163,32 @@ static void sdmmc_gpio(void)
 
     // Configure OTYPER
     // Clear all of them for push pull
-    for(uint32_t pos = 8; pos <= 12; pos++) {
+    for (uint32_t pos = 8; pos <= 12; pos++)
+    {
         GPIOC->OTYPER &= ~(0x1U << pos);
     }
 
     GPIOD->OTYPER &= ~(0x1U << 2);
 
-
     // Configure PUPDR
     // Clear all of them as there's internal resistors
     uint32_t startPUPDR = GPIO_PUPDR_PUPD8_Pos;
-    for(uint32_t pos = startPUPDR, i = 0; i < 5; pos += 2U, i++) {
+    for (uint32_t pos = startPUPDR, i = 0; i < 5; pos += 2U, i++)
+    {
         GPIOC->PUPDR &= ~(0x3U << pos);
     }
 
     GPIOD->PUPDR &= ~(0x3U << GPIO_PUPDR_PUPD2_Pos);
 
-
     // Configure OSPEEDR
     // SDDMC is very high speed, so use high speed
     uint32_t startOSPEEDR = GPIO_OSPEEDER_OSPEEDR8;
-    for(uint32_t mask = startOSPEEDR, i = 0; i < 5; mask <<= 2U, i++) {
+    for (uint32_t mask = startOSPEEDR, i = 0; i < 5; mask <<= 2U, i++)
+    {
         GPIOC->OSPEEDR |= (mask);
     }
 
     GPIOD->OSPEEDR |= (GPIO_OSPEEDER_OSPEEDR2);
-
 
     return;
 }
@@ -110,14 +202,13 @@ static void sdmmc_clock(void)
     // Use MSI and divide by 1
     RCC->PLLCFGR &= ~(RCC_PLLCFGR_PLLSRC);
     RCC->PLLCFGR |= RCC_PLLCFGR_PLLSRC_MSI;
-    
+
     RCC->PLLCFGR &= ~(RCC_PLLCFGR_PLLM);
 
-    
     // Configure PLLSAI1 to get 48 MHz from 4 MHz
     // Multiply by 24
     RCC->PLLSAI1CFGR &= ~(RCC_PLLSAI1CFGR_PLLSAI1N);
-    RCC->PLLSAI1CFGR |= (24 << RCC_PLLSAI1CFGR_PLLSAI1N_Pos);
+    RCC->PLLSAI1CFGR |= (SDMMC_PLL_N << RCC_PLLSAI1CFGR_PLLSAI1N_Pos);
 
     // Divide by 2
     RCC->PLLSAI1CFGR &= ~(RCC_PLLSAI1CFGR_PLLSAI1Q);
@@ -142,7 +233,7 @@ static void sdmmc_clock(void)
 static void sdmmc_peripheral(void)
 {
     // Configure CLKCR
-    SDMMC1->CLKCR = (120U << SDMMC_CLKCR_CLKDIV_Pos);
+    SDMMC1->CLKCR = (SDMMC_INIT_CLKDIV << SDMMC_CLKCR_CLKDIV_Pos);
 
     // Set power control to power-on
     SDMMC1->POWER |= SDMMC_POWER_PWRCTRL;
@@ -152,12 +243,13 @@ static void sdmmc_peripheral(void)
 
     // Allow card startup clock cycles
     // Allow 2ms delay
-    sdmmc_delay(2);
+    sdmmc_delay(SDMMC_STARTUP_DELAY_MS);
 
     return;
 }
 
-void SDMMC_init(void) {
+void SDMMC_init(void)
+{
     sdmmc_gpio();
     Terminal_sendString("SDMMC GPIO configured.\r\n");
 
@@ -170,51 +262,374 @@ void SDMMC_init(void) {
     Terminal_sendString("SDMMC peripheral ready.\r\n");
 
     // Initialize microSD card
-    sdmmc_sendCommand(0, 0, 0);
+    sdmmc_initCard();
 }
 
-static uint32_t sdmmc_sendCommand(uint8_t cmd,
-                                  uint32_t arg,
-                                  uint8_t response)
+static uint32_t sdmmc_sendCommand(
+    SD_Command_t cmd,
+    uint32_t arg,
+    SD_Response_t response)
 {
     // Log the command
-    char cmdMsg[20]; 
-    snprintf(cmdMsg, sizeof(cmdMsg), "Sending CMD %d...\r\n", cmd);
+    char cmdMsg[20];
+    snprintf(cmdMsg, sizeof(cmdMsg), "Sending CMD %u...\r\n", (unsigned int)(cmd));
     Terminal_sendString(cmdMsg);
 
     // Clear previous command status flags
-    uint32_t mask = SDMMC_ICR_CCRCFAILC | 
+    uint32_t mask = SDMMC_ICR_CCRCFAILC |
                     SDMMC_ICR_CTIMEOUTC |
                     SDMMC_ICR_CMDRENDC |
                     SDMMC_ICR_CMDSENTC;
-    SDMMC1->ICR &= mask;
+    SDMMC1->ICR = mask;
 
     // Load command argument
     SDMMC1->ARG = arg;
 
     // Configure and transmit command
-    SDMMC1->CMD = (cmd << SDMMC_CMD_CMDINDEX_Pos)
-                | (response << SDMMC_CMD_WAITRESP_Pos)
-                | SDMMC_CMD_CPSMEN;
+    SDMMC1->CMD = (cmd << SDMMC_CMD_CMDINDEX_Pos) | (response << SDMMC_CMD_WAITRESP_Pos) | SDMMC_CMD_CPSMEN;
 
-    // Wait for command completion
-    while (!(SDMMC1->STA & SDMMC_STA_CMDSENT))
+    uint32_t completionMask;
+    if (response == SD_RESP_NONE)
     {
-        // Wait for command transmission
+        completionMask = SDMMC_STA_CMDSENT;
+    }
+    else
+    {
+        completionMask = SDMMC_STA_CMDREND | SDMMC_STA_CCRCFAIL | SDMMC_STA_CTIMEOUT;
+    }
+
+    // Wait for command completion, but allow timeout
+    uint32_t remaining = SDMMC_CMD_POLL_LIMIT;
+    while (!(SDMMC1->STA & completionMask))
+    {
+        remaining--;
+
+        if (remaining == 0U)
+        {
+            Terminal_sendString("CMD software timeout.\r\n");
+            break;
+        }
     }
 
     // Return status
     return SDMMC1->STA;
 }
 
+//**************************//
+// SDMMC specific commands  //
+//**************************//
 
-// Presumed functions for usage
-void SDMMC_writeString(const char* str) {
+static void sdmmc_initCard(void)
+{
+    uint32_t status;
+
+    status = sdmmc_sendCommand(
+        SD_CMD_GO_IDLE_STATE,
+        0U,
+        SD_RESP_NONE);
+
+    if (sdmmc_checkStatus(status, SD_RESP_NONE, false))
+    {
+        Terminal_sendString("CMD0 transmitted.\r\n");
+    }
+    else
+    {
+        Terminal_sendString("CMD0 failed.\r\n");
+        return;
+    }
+
+    sdmmc_delay(SDMMC_RESET_DELAY_MS);
+
+    // CMD8 - Send interface condition
+    status = sdmmc_sendCommand(
+        SD_CMD_SEND_IF_COND,
+        SD_CMD8_ARGUMENT,
+        SD_RESP_SHORT);
+
+    // Check the status of CMD8
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD8 failed.\r\n");
+        return;
+    }
+
+    // Print the response
+    uint32_t r7 = SDMMC1->RESP1;
+    char responseMsg[48];
+
+    snprintf(responseMsg, sizeof(responseMsg),
+             "CMD8 response: 0x%08" PRIX32 "\r\n",
+             r7);
+
+    Terminal_sendString(responseMsg);
+
+    // Command 8 was successful, so check the response
+    if ((r7 & SD_CMD8_RESPONSE_MASK) == SD_CMD8_EXPECTED_RESPONSE)
+    {
+        Terminal_sendString("CMD8 verified successfully.\r\n");
+    }
+    else
+    {
+        Terminal_sendString("CMD8 response mismatch.\r\n");
+        return;
+    }
+
+    if (!sdmmc_initOperatingConditions())
+    {
+        Terminal_sendString("Operating conditions failed.\r\n");
+        return;
+    }
+
+    status = sdmmc_sendCommand(
+        SD_CMD_ALL_SEND_CID,
+        0U,
+        SD_RESP_LONG);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_LONG, true))
+    {
+        Terminal_sendString("CMD2 failed.\r\n");
+        return;
+    }
+
+    static uint32_t sdmmc_cid[4];
+    sdmmc_cid[0] = SDMMC1->RESP1;
+    sdmmc_cid[1] = SDMMC1->RESP2;
+    sdmmc_cid[2] = SDMMC1->RESP3;
+    sdmmc_cid[3] = SDMMC1->RESP4;
+
+    for (int i = 0; i < 4; i++)
+    {
+        snprintf(responseMsg, sizeof(responseMsg),
+                 "CMD2 response %d: 0x%08" PRIX32 "\r\n",
+                 i, sdmmc_cid[i]);
+
+        Terminal_sendString(responseMsg);
+    }
+
+    // Send CMD3 command
+    status = sdmmc_sendCommand(
+        SD_CMD_SEND_RELATIVE_ADDR,
+        0U,
+        SD_RESP_SHORT);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD3 failed.\r\n");
+        return;
+    }
+
+    // Read response of CMD3
+    uint32_t r6 = SDMMC1->RESP1;
+    if (r6 & SD_R6_ERROR_MASK)
+    {
+        Terminal_sendString("CMD3: Card error.\r\n");
+        return;
+    }
+    sdmmc_rca = (uint16_t)(r6 >> 16);
+
+    snprintf(responseMsg, sizeof(responseMsg),
+             "CMD3 response: 0x%04" PRIX32 "\r\n",
+             sdmmc_rca);
+
+    Terminal_sendString(responseMsg);
+
+    status = sdmmc_sendCommand(
+        SD_CMD_SEND_CSD,
+        ((uint32_t)sdmmc_rca << SD_R6_RCA_Pos),
+        SD_RESP_LONG);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_LONG, true))
+    {
+        Terminal_sendString("CMD9 failed.\r\n");
+        return;
+    }
+
+    static uint32_t sdmmc_csd[4];
+
+    sdmmc_csd[0] = SDMMC1->RESP1;
+    sdmmc_csd[1] = SDMMC1->RESP2;
+    sdmmc_csd[2] = SDMMC1->RESP3;
+    sdmmc_csd[3] = SDMMC1->RESP4;
+
+    Terminal_sendString("\n");
+    for (int i = 0; i < 4; i++)
+    {
+        snprintf(responseMsg, sizeof(responseMsg),
+                 "CMD9 response %d: 0x%08" PRIX32 "\r\n",
+                 i, sdmmc_csd[i]);
+
+        Terminal_sendString(responseMsg);
+    }
+
+    Terminal_sendString("\n");
+    status = sdmmc_sendCommand(
+        SD_CMD_SELECT_CARD,
+        ((uint32_t)sdmmc_rca << SD_R6_RCA_Pos),
+        SD_RESP_SHORT);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD7 failed.\r\n");
+        return;
+    }
+
+    uint32_t r1 = SDMMC1->RESP1;
+    uint32_t cardState =
+        (r1 & SD_R1_STATE_MASK) >> SD_R1_STATE_Pos;
+
+    snprintf(responseMsg, sizeof(responseMsg),
+             "CMD7 card state: %" PRIu32 "\r\n",
+             cardState);
+
+    Terminal_sendString(responseMsg);
+
+    Terminal_sendString("\n");
+    status = sdmmc_sendCommand(
+        SD_CMD_SEND_STATUS,
+        ((uint32_t)sdmmc_rca << SD_R6_RCA_Pos),
+        SD_RESP_SHORT);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD13 failed.\r\n");
+        return;
+    }
+
+    r1 = SDMMC1->RESP1;
+    cardState = (r1 & SD_R1_STATE_MASK) >> SD_R1_STATE_Pos;
+
+    snprintf(responseMsg, sizeof(responseMsg),
+             "CMD7 card state: %" PRIu32 "\r\n",
+             cardState);
+
+    Terminal_sendString(responseMsg);
+
+    bool ready = (r1 & SD_R1_READY_FOR_DATA) != 0U;
+
+    if(ready) {
+        Terminal_sendString("Card ready for data transfers.");
+    }
+    else {
+        // Need error handling
+    }
 
     return;
 }
 
-void SDMMC_readString(char* buffer, uint32_t length) {
+static bool sdmmc_readBlock(uint32_t block,
+                            uint8_t *buffer) {
+
+                            }
+
+static bool sdmmc_initOperatingConditions(void)
+{
+    uint32_t status;
+    for (uint32_t attempt = 0;
+         attempt < SD_INIT_RETRY_LIMIT;
+         attempt++)
+    {
+
+        // Send CMD55
+        status = sdmmc_sendCommand(
+            SD_CMD_APP_CMD,
+            0U,
+            SD_RESP_SHORT);
+
+        // Check the status of CMD55
+        if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+        {
+            Terminal_sendString("CMD55 failed.\r\n");
+            return false;
+        }
+
+        // Read the R1 response
+        uint32_t r1 = SDMMC1->RESP1;
+
+        // Verify APP_CMD bit
+        if (!(r1 & SD_R1_APP_CMD))
+        {
+            Terminal_sendString("CMD55: APP_CMD not set.\r\n");
+            return false;
+        }
+
+        Terminal_sendString("CMD55 verified.\r\n");
+
+        status = sdmmc_sendCommand(
+            (SD_Command_t)SD_ACMD_SEND_OP_COND,
+            SD_ACMD41_ARGUMENT,
+            SD_RESP_SHORT);
+
+        if (!sdmmc_checkStatus(status, SD_RESP_SHORT, false))
+        {
+            Terminal_sendString("ACMD failed.\r\n");
+            return false;
+        }
+
+        uint32_t ocr = SDMMC1->RESP1;
+        char responseMsg[48];
+
+        snprintf(responseMsg, sizeof(responseMsg),
+                 "ACMD41 OCR: 0x%08" PRIX32 "\r\n",
+                 ocr);
+
+        Terminal_sendString(responseMsg);
+
+        if (ocr & SD_OCR_READY)
+        {
+            sdmmc_blockAddressing =
+                (ocr & SD_OCR_CCS) != 0U;
+
+            Terminal_sendString("SD card ready.\r\n");
+            return true;
+        }
+
+        sdmmc_delay(SD_INIT_RETRY_DELAY_MS);
+    }
+
+    Terminal_sendString("Card initialization timeout.\r\n");
+    return false;
+}
+
+static bool sdmmc_checkStatus(uint32_t status,
+                              SD_Response_t response,
+                              bool checkCRC)
+{
+    if (status & SDMMC_STA_CTIMEOUT)
+    {
+        Terminal_sendString("Response timeout.\r\n");
+        return false;
+    }
+
+    if (checkCRC && (status & SDMMC_STA_CCRCFAIL))
+    {
+        Terminal_sendString("CRC error.\r\n");
+        return false;
+    }
+
+    // status should vary depeneding on what's expected
+    if (response == SD_RESP_NONE)
+    {
+        return (status & SDMMC_STA_CMDSENT) != 0U;
+    }
+
+    if (!checkCRC)
+    {
+        return (status & (SDMMC_STA_CMDREND |
+                          SDMMC_STA_CCRCFAIL)) != 0U;
+    }
+
+    return (status & SDMMC_STA_CMDREND) != 0U;
+}
+
+// Presumed functions for usage
+void SDMMC_writeString(const char *str)
+{
+
+    return;
+}
+
+void SDMMC_readString(char *buffer, uint32_t length)
+{
 
     return;
 }
