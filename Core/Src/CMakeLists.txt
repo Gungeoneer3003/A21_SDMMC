@@ -1,1 +1,2 @@
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE main.c rng.c pir.c dfplayer.c init.c keypad.c lcd.c rtc.c)
+file(GLOB C_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.c")
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${C_SOURCES})
