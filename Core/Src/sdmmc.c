@@ -21,6 +21,14 @@
 #define SDMMC_BLOCK_SIZE 512U
 #define SDMMC_INIT_CLKDIV 158U
 #define SDMMC_CMD_POLL_LIMIT 100000U
+#define SDMMC_BLOCK_SIZE_EXP 9U
+#define SDMMC_DATA_TIMEOUT_CYCLES 300000U
+#define SDMMC_FIFO_WORD_BYTES 4U
+#define SDMMC_READ_ERROR_MASK \
+    (SDMMC_STA_DCRCFAIL | SDMMC_STA_DTIMEOUT | SDMMC_STA_RXOVERR)
+#define SDMMC_DATA_POLL_LIMIT 100000U
+#define SDMMC_READ_COMPLETE_MASK \
+    (SDMMC_STA_DATAEND | SDMMC_STA_DBCKEND)
 
 #define SD_CMD8_VOLTAGE_27_36V (1U << 8U)
 #define SD_CMD8_CHECK_PATTERN 0xAAU
@@ -29,21 +37,23 @@
 #define SD_CMD8_RESPONSE_MASK 0xFFFU
 #define SD_CMD8_EXPECTED_RESPONSE SD_CMD8_ARGUMENT
 
-#define SD_R1_APP_CMD (1U << 5U)
-
 #define SD_ACMD41_HCS (1U << 30U)
 #define SD_ACMD41_VOLTAGE_MASK 0x00FF8000U
 #define SD_ACMD41_ARGUMENT \
     (SD_ACMD41_HCS | SD_ACMD41_VOLTAGE_MASK)
+
 #define SD_OCR_READY (1U << 31U)
 #define SD_OCR_CCS (1U << 30U)
 
 #define SD_R6_RCA_Pos 16U
 #define SD_R6_ERROR_MASK 0xE000U
 
+#define SD_R1_APP_CMD (1U << 5U)
+#define SD_R1_ERROR_MASK 0xFDFFE008U
 #define SD_R1_STATE_Pos 9U
 #define SD_R1_STATE_MASK (0xFU << SD_R1_STATE_Pos)
 #define SD_R1_READY_FOR_DATA (1U << 8U)
+
 #define SD_STATE_TRANSFER 4U
 
 #define SD_INIT_RETRY_LIMIT 100U
@@ -499,27 +509,68 @@ static void sdmmc_initCard(void)
     cardState = (r1 & SD_R1_STATE_MASK) >> SD_R1_STATE_Pos;
 
     snprintf(responseMsg, sizeof(responseMsg),
-             "CMD7 card state: %" PRIu32 "\r\n",
+             "CMD13 Card State: %" PRIu32 "\r\n",
              cardState);
 
     Terminal_sendString(responseMsg);
 
     bool ready = (r1 & SD_R1_READY_FOR_DATA) != 0U;
 
-    if(ready) {
-        Terminal_sendString("Card ready for data transfers.");
+    if (ready && cardState == SD_STATE_TRANSFER)
+    {
+        Terminal_sendString("Card ready for data transfers.\r\n");
+
+        // Do a small test
+        if (!sdmmc_blockAddressing)
+        {
+            Terminal_sendString("CMD16 required.\r\n");
+            return;
+        }
+        static uint8_t testBuffer[SDMMC_BLOCK_SIZE];
+
+        // Read Block 0
+        if (sdmmc_readBlock(0U, testBuffer))
+        {
+            Terminal_sendString("Block read successful!\r\n");
+
+            // Print first 4 bytes of buffer contents
+            for (int i = 0; i < 32; i++)
+            {
+                snprintf(responseMsg, sizeof(responseMsg),
+                         "0x%02X ",
+                         (unsigned int)testBuffer[i]);
+
+                Terminal_sendString(responseMsg);
+
+                if(i % 4 == 3)
+                    Terminal_sendString("\r\n");
+            }
+            Terminal_sendString("\r\n");
+
+            Terminal_sendString("\r\n");
+            snprintf(responseMsg, sizeof(responseMsg),
+                         "0x%02X ",
+                         (unsigned int)testBuffer[510]);
+            Terminal_sendString(responseMsg);
+
+            snprintf(responseMsg, sizeof(responseMsg),
+                         "0x%02X ",
+                         (unsigned int)testBuffer[511]);
+            Terminal_sendString(responseMsg);
+            
+        }
+        else
+        {
+            Terminal_sendString("Block read failed.\r\n");
+        }
     }
-    else {
+    else
+    {
         // Need error handling
     }
 
     return;
 }
-
-static bool sdmmc_readBlock(uint32_t block,
-                            uint8_t *buffer) {
-
-                            }
 
 static bool sdmmc_initOperatingConditions(void)
 {
@@ -619,6 +670,126 @@ static bool sdmmc_checkStatus(uint32_t status,
     }
 
     return (status & SDMMC_STA_CMDREND) != 0U;
+}
+
+static bool sdmmc_readBlock(uint32_t block,
+                            uint8_t *buffer)
+{
+    SDMMC1->DCTRL = 0U;
+
+    SDMMC1->ICR = SDMMC_ICR_DCRCFAILC |
+                  SDMMC_ICR_DTIMEOUTC |
+                  SDMMC_ICR_RXOVERRC |
+                  SDMMC_ICR_DATAENDC |
+                  SDMMC_ICR_DBCKENDC;
+
+    SDMMC1->DTIMER = SDMMC_DATA_TIMEOUT_CYCLES;
+    SDMMC1->DLEN = SDMMC_BLOCK_SIZE;
+
+    SDMMC1->DCTRL =
+        (SDMMC_BLOCK_SIZE_EXP << SDMMC_DCTRL_DBLOCKSIZE_Pos) | SDMMC_DCTRL_DTDIR | SDMMC_DCTRL_DTEN;
+
+    // CMD17
+    uint32_t address = sdmmc_blockAddressing
+                           ? block
+                           : (block * SDMMC_BLOCK_SIZE);
+
+    Terminal_sendString("\n");
+    uint32_t status = sdmmc_sendCommand(
+        SD_CMD_READ_SINGLE_BLOCK,
+        address,
+        SD_RESP_SHORT);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD17 failed.\r\n");
+        SDMMC1->DCTRL = 0;
+        return false;
+    }
+
+    uint32_t r1 = SDMMC1->RESP1;
+
+    if (r1 & SD_R1_ERROR_MASK)
+    {
+        SDMMC1->DCTRL = 0U;
+        Terminal_sendString("Card read error.\r\n");
+        return false;
+    }
+
+    // Read FIFO
+    uint32_t bytesRead = 0U;
+    uint32_t remaining = SDMMC_DATA_POLL_LIMIT;
+    while (bytesRead < SDMMC_BLOCK_SIZE)
+    {
+        status = SDMMC1->STA;
+
+        if (status & SDMMC_READ_ERROR_MASK)
+        {
+            SDMMC1->DCTRL = 0U;
+            Terminal_sendString("Data read error.\r\n");
+            return false;
+        }
+
+        if (status & SDMMC_STA_RXDAVL)
+        {
+            uint32_t word = SDMMC1->FIFO;
+
+            memcpy(&buffer[bytesRead], &word,
+                   SDMMC_FIFO_WORD_BYTES);
+
+            bytesRead += SDMMC_FIFO_WORD_BYTES;
+            remaining = SDMMC_DATA_POLL_LIMIT;
+        }
+        else
+        {
+            remaining--;
+
+            if (remaining == 0U)
+            {
+                SDMMC1->DCTRL = 0U;
+                Terminal_sendString("FIFO software timeout.\r\n");
+                return false;
+            }
+        }
+    }
+
+    // Verify transfer status
+    remaining = SDMMC_DATA_POLL_LIMIT;
+    while (true)
+    {
+        status = SDMMC1->STA;
+
+        if (status & SDMMC_READ_ERROR_MASK)
+        {
+            // Disable DPSM, report error and return false
+            SDMMC1->DCTRL = 0U;
+            Terminal_sendString("Data transfer error in reading block.");
+            return false;
+        }
+
+        if ((status & SDMMC_READ_COMPLETE_MASK) == SDMMC_READ_COMPLETE_MASK)
+        {
+            break;
+        }
+        else
+        {
+            remaining--;
+
+            if (remaining == 0U)
+            {
+                SDMMC1->DCTRL = 0U;
+                Terminal_sendString("Transfer verification software timeout.\r\n");
+                return false;
+            }
+        }
+    }
+
+    SDMMC1->DCTRL = 0U;
+
+    SDMMC1->ICR = SDMMC_ICR_DATAENDC |
+                  SDMMC_ICR_DBCKENDC;
+
+    return true;
 }
 
 // Presumed functions for usage
