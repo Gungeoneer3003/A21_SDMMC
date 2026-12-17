@@ -27,7 +27,7 @@ static void uart_gpio(void) {
     GPIOA->AFR[0] &= ~(GPIO_AFRL_AFSEL2_Msk | GPIO_AFRL_AFSEL3_Msk);
 	GPIOA->AFR[0] |= (GPIO_AF7_USART2 << GPIO_AFRL_AFSEL2_Pos) | (GPIO_AF7_USART2 << GPIO_AFRL_AFSEL3_Pos);
 
-    // Configure PA9 as push-pull
+    // Configure PA2 as push-pull
     GPIOA->OTYPER &= ~(1U << 2);
 
     // Configure PUPDR and no pull for TX and pull-up for RX
