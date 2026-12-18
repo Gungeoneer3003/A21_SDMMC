@@ -18,7 +18,6 @@
 #define SDMMC_INIT_CLK_HZ 400000U
 #define SDMMC_STARTUP_DELAY_MS 10U
 #define SDMMC_RESET_DELAY_MS 10U
-#define SDMMC_BLOCK_SIZE 512U
 #define SDMMC_INIT_CLKDIV 158U
 #define SDMMC_CMD_POLL_LIMIT 100000U
 #define SDMMC_BLOCK_SIZE_EXP 9U
@@ -27,8 +26,17 @@
 #define SDMMC_READ_ERROR_MASK \
     (SDMMC_STA_DCRCFAIL | SDMMC_STA_DTIMEOUT | SDMMC_STA_RXOVERR)
 #define SDMMC_DATA_POLL_LIMIT 100000U
+
+#define SDMMC_TEST_BLOCK 100U
+
 #define SDMMC_READ_COMPLETE_MASK \
     (SDMMC_STA_DATAEND | SDMMC_STA_DBCKEND)
+
+#define SDMMC_WRITE_ERROR_MASK \
+    (SDMMC_STA_DCRCFAIL | SDMMC_STA_DTIMEOUT | SDMMC_STA_TXUNDERR)
+#define SDMMC_WRITE_COMPLETE_MASK \
+    (SDMMC_STA_DATAEND | SDMMC_STA_DBCKEND)
+#define SD_WRITE_SETTLE_DELAY_MS 25U
 
 #define SD_CMD8_VOLTAGE_27_36V (1U << 8U)
 #define SD_CMD8_CHECK_PATTERN 0xAAU
@@ -55,6 +63,12 @@
 #define SD_R1_READY_FOR_DATA (1U << 8U)
 
 #define SD_STATE_TRANSFER 4U
+#define SD_STATE_PROGRAMMING 7U
+#define SD_ACMD6_4BIT 2U
+#define SDMMC_BUS_WIDTH_4BIT 1U
+
+#define SD_WRITE_RETRY_LIMIT 100U
+#define SD_WRITE_RETRY_DELAY_MS 10U
 
 #define SD_INIT_RETRY_LIMIT 100U
 #define SD_INIT_RETRY_DELAY_MS 10U
@@ -100,7 +114,6 @@ typedef enum
 } SD_Response_t;
 
 // Function Prototypes
-static void sdmmc_delay(uint32_t ms);
 static void sdmmc_gpio(void);
 static void sdmmc_clock(void);
 static void sdmmc_peripheral(void);
@@ -108,18 +121,18 @@ static uint32_t sdmmc_sendCommand(
     SD_Command_t cmd,
     uint32_t arg,
     SD_Response_t response);
-static void sdmmc_initCard(void);
+static bool sdmmc_initCard(void);
 static bool sdmmc_initOperatingConditions(void);
 static bool sdmmc_checkStatus(uint32_t status,
                               SD_Response_t response,
                               bool checkCRC);
-static bool sdmmc_readBlock(uint32_t block,
-                            uint8_t *buffer);
+static bool sdmmc_setBusWidth(void);
+
 // Global variables
 static bool sdmmc_blockAddressing = false;
 static uint16_t sdmmc_rca = 0U;
 
-static void sdmmc_delay(uint32_t ms)
+void SDMMC_delay(uint32_t ms)
 {
     // Disable SysTick
     SysTick->CTRL = 0;
@@ -190,6 +203,16 @@ static void sdmmc_gpio(void)
 
     GPIOD->PUPDR &= ~(0x3U << GPIO_PUPDR_PUPD2_Pos);
 
+    // Enable 4 bit mode
+    GPIOC->PUPDR |=
+        (1U << GPIO_PUPDR_PUPD9_Pos) |
+        (1U << GPIO_PUPDR_PUPD10_Pos) |
+        (1U << GPIO_PUPDR_PUPD11_Pos);
+
+    // Enable pull ups for CMD and DAT0 as a debug
+    GPIOD->PUPDR |= (1U << GPIO_PUPDR_PUPD2_Pos);
+    GPIOC->PUPDR |= (1U << GPIO_PUPDR_PUPD8_Pos);
+
     // Configure OSPEEDR
     // SDDMC is very high speed, so use high speed
     uint32_t startOSPEEDR = GPIO_OSPEEDER_OSPEEDR8;
@@ -253,12 +276,12 @@ static void sdmmc_peripheral(void)
 
     // Allow card startup clock cycles
     // Allow 2ms delay
-    sdmmc_delay(SDMMC_STARTUP_DELAY_MS);
+    SDMMC_delay(SDMMC_STARTUP_DELAY_MS);
 
     return;
 }
 
-void SDMMC_init(void)
+bool SDMMC_init(void)
 {
     sdmmc_gpio();
     Terminal_sendString("SDMMC GPIO configured.\r\n");
@@ -272,7 +295,7 @@ void SDMMC_init(void)
     Terminal_sendString("SDMMC peripheral ready.\r\n");
 
     // Initialize microSD card
-    sdmmc_initCard();
+    return sdmmc_initCard();
 }
 
 static uint32_t sdmmc_sendCommand(
@@ -329,7 +352,7 @@ static uint32_t sdmmc_sendCommand(
 // SDMMC specific commands  //
 //**************************//
 
-static void sdmmc_initCard(void)
+static bool sdmmc_initCard(void)
 {
     uint32_t status;
 
@@ -345,10 +368,10 @@ static void sdmmc_initCard(void)
     else
     {
         Terminal_sendString("CMD0 failed.\r\n");
-        return;
+        return false;
     }
 
-    sdmmc_delay(SDMMC_RESET_DELAY_MS);
+    SDMMC_delay(SDMMC_RESET_DELAY_MS);
 
     // CMD8 - Send interface condition
     status = sdmmc_sendCommand(
@@ -360,7 +383,7 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
     {
         Terminal_sendString("CMD8 failed.\r\n");
-        return;
+        return false;
     }
 
     // Print the response
@@ -381,13 +404,13 @@ static void sdmmc_initCard(void)
     else
     {
         Terminal_sendString("CMD8 response mismatch.\r\n");
-        return;
+        return false;
     }
 
     if (!sdmmc_initOperatingConditions())
     {
         Terminal_sendString("Operating conditions failed.\r\n");
-        return;
+        return false;
     }
 
     status = sdmmc_sendCommand(
@@ -398,7 +421,7 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_LONG, true))
     {
         Terminal_sendString("CMD2 failed.\r\n");
-        return;
+        return false;
     }
 
     static uint32_t sdmmc_cid[4];
@@ -425,7 +448,7 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
     {
         Terminal_sendString("CMD3 failed.\r\n");
-        return;
+        return false;
     }
 
     // Read response of CMD3
@@ -433,7 +456,7 @@ static void sdmmc_initCard(void)
     if (r6 & SD_R6_ERROR_MASK)
     {
         Terminal_sendString("CMD3: Card error.\r\n");
-        return;
+        return false;
     }
     sdmmc_rca = (uint16_t)(r6 >> 16);
 
@@ -451,7 +474,7 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_LONG, true))
     {
         Terminal_sendString("CMD9 failed.\r\n");
-        return;
+        return false;
     }
 
     static uint32_t sdmmc_csd[4];
@@ -480,7 +503,7 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
     {
         Terminal_sendString("CMD7 failed.\r\n");
-        return;
+        return false;
     }
 
     uint32_t r1 = SDMMC1->RESP1;
@@ -502,11 +525,17 @@ static void sdmmc_initCard(void)
     if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
     {
         Terminal_sendString("CMD13 failed.\r\n");
-        return;
+        return false;
     }
 
     r1 = SDMMC1->RESP1;
     cardState = (r1 & SD_R1_STATE_MASK) >> SD_R1_STATE_Pos;
+
+    if (r1 & SD_R1_ERROR_MASK)
+    {
+        Terminal_sendString("Card status error.\r\n");
+        return false;
+    }
 
     snprintf(responseMsg, sizeof(responseMsg),
              "CMD13 Card State: %" PRIu32 "\r\n",
@@ -520,56 +549,116 @@ static void sdmmc_initCard(void)
     {
         Terminal_sendString("Card ready for data transfers.\r\n");
 
+        // if (!sdmmc_setBusWidth())
+        // {
+        //     Terminal_sendString("Bus configuration failed.\r\n");
+        //     return;
+        // }
+        // Terminal_sendString("4-bit mode enabled.\r\n");
+
         // Do a small test
         if (!sdmmc_blockAddressing)
         {
             Terminal_sendString("CMD16 required.\r\n");
-            return;
+            return false;
         }
-        static uint8_t testBuffer[SDMMC_BLOCK_SIZE];
 
-        // Read Block 0
-        if (sdmmc_readBlock(0U, testBuffer))
-        {
-            Terminal_sendString("Block read successful!\r\n");
+        return true;
 
-            // Print first 4 bytes of buffer contents
-            for (int i = 0; i < 32; i++)
-            {
-                snprintf(responseMsg, sizeof(responseMsg),
-                         "0x%02X ",
-                         (unsigned int)testBuffer[i]);
+        // static uint8_t writeBuffer[SDMMC_BLOCK_SIZE];
+        // static uint8_t readBuffer[SDMMC_BLOCK_SIZE];
 
-                Terminal_sendString(responseMsg);
+        // for (uint32_t i = 0U; i < SDMMC_BLOCK_SIZE; i++)
+        // {
+        //     writeBuffer[i] = (uint8_t)i;
+        // }
 
-                if(i % 4 == 3)
-                    Terminal_sendString("\r\n");
-            }
-            Terminal_sendString("\r\n");
+        // // Persistent Read Test
+        // if (sdmmc_readBlock(SDMMC_TEST_BLOCK, readBuffer))
+        // {
+        //     // Compare both buffers using memcmp()
+        //     int copyStatus = memcmp(writeBuffer, readBuffer, SDMMC_BLOCK_SIZE);
 
-            Terminal_sendString("\r\n");
-            snprintf(responseMsg, sizeof(responseMsg),
-                         "0x%02X ",
-                         (unsigned int)testBuffer[510]);
-            Terminal_sendString(responseMsg);
+        //     // Report whether they match
+        //     if (copyStatus == 0)
+        //     {
 
-            snprintf(responseMsg, sizeof(responseMsg),
-                         "0x%02X ",
-                         (unsigned int)testBuffer[511]);
-            Terminal_sendString(responseMsg);
-            
-        }
-        else
-        {
-            Terminal_sendString("Block read failed.\r\n");
-        }
+        //         Terminal_sendString("Persistent read successful!\r\n");
+        //     }
+        //     else
+        //     {
+        //         Terminal_sendString("Persistent read failed.\r\n");
+        //     }
+        // }
+
+        // Write and Read Test
+        // if (sdmmc_writeBlock(SDMMC_TEST_BLOCK, writeBuffer))
+        // {
+        //     Terminal_sendString("Block write successful!\r\n");
+
+        //     if (sdmmc_readBlock(SDMMC_TEST_BLOCK, readBuffer))
+        //     {
+        //         // Compare both buffers using memcmp()
+        //         int copyStatus = memcmp(writeBuffer, readBuffer, SDMMC_BLOCK_SIZE);
+
+        //         // Report whether they match
+        //         if (copyStatus == 0)
+        //         {
+        //             Terminal_sendString("Block write and read successful!.\r\n");
+        //         }
+        //         else
+        //         {
+        //             Terminal_sendString("Block write and read failed.\r\n");
+        //         }
+        //     }
+        //     else
+        //     {
+        //         Terminal_sendString("Block read failed.\r\n");
+        //     }
+        // }
+        // else
+        // {
+        //     Terminal_sendString("Block write failed.\r\n");
+        // }
+
+        // Read Block 0 Test
+        // if (sdmmc_readBlock(0U, testBuffer))
+        // {
+        //     Terminal_sendString("Block read successful!\r\n");
+
+        //     // Print first 4 bytes of buffer contents
+        //     for (int i = 0; i < 32; i++)
+        //     {
+        //         snprintf(responseMsg, sizeof(responseMsg),
+        //                  "0x%02X ",
+        //                  (unsigned int)testBuffer[i]);
+
+        //         Terminal_sendString(responseMsg);
+
+        //         if (i % 4 == 3)
+        //             Terminal_sendString("\r\n");
+        //     }
+        //     Terminal_sendString("\r\n");
+
+        //     // Read the last four bytes since that will be a signature
+        //     snprintf(responseMsg, sizeof(responseMsg),
+        //              "0x%02X ",
+        //              (unsigned int)testBuffer[510]);
+        //     Terminal_sendString(responseMsg);
+
+        //     snprintf(responseMsg, sizeof(responseMsg),
+        //              "0x%02X ",
+        //              (unsigned int)testBuffer[511]);
+        //     Terminal_sendString(responseMsg);
+        // }
+        // else
+        // {
+        //     Terminal_sendString("Block read failed.\r\n");
+        // }
     }
-    else
-    {
-        // Need error handling
-    }
 
-    return;
+    Terminal_sendString("Card not ready.\r\n");
+    return false;
 }
 
 static bool sdmmc_initOperatingConditions(void)
@@ -634,7 +723,7 @@ static bool sdmmc_initOperatingConditions(void)
             return true;
         }
 
-        sdmmc_delay(SD_INIT_RETRY_DELAY_MS);
+        SDMMC_delay(SD_INIT_RETRY_DELAY_MS);
     }
 
     Terminal_sendString("Card initialization timeout.\r\n");
@@ -672,8 +761,68 @@ static bool sdmmc_checkStatus(uint32_t status,
     return (status & SDMMC_STA_CMDREND) != 0U;
 }
 
-static bool sdmmc_readBlock(uint32_t block,
-                            uint8_t *buffer)
+static bool sdmmc_setBusWidth(void)
+{
+    uint32_t status;
+
+    // Send CMD55 with RCA
+    status = sdmmc_sendCommand(
+        SD_CMD_APP_CMD,
+        ((uint32_t)sdmmc_rca << SD_R6_RCA_Pos),
+        SD_RESP_SHORT);
+
+    // Validate command, R1 errors and APP_CMD bit
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD55 failed.\r\n");
+        return false;
+    }
+
+    uint32_t r1 = SDMMC1->RESP1;
+
+    if (r1 & SD_R1_ERROR_MASK)
+    {
+        Terminal_sendString("CMD55 card error.\r\n");
+        return false;
+    }
+
+    if (!(r1 & SD_R1_APP_CMD))
+    {
+        Terminal_sendString("APP_CMD not set.\r\n");
+        return false;
+    }
+
+    // Send ACMD6
+    status = sdmmc_sendCommand(
+        (SD_Command_t)SD_ACMD_SET_BUS_WIDTH,
+        SD_ACMD6_4BIT,
+        SD_RESP_SHORT);
+
+    // Validate command and R1 errors
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("ACMD failed.\r\n");
+        return false;
+    }
+
+    r1 = SDMMC1->RESP1;
+    if (r1 & SD_R1_ERROR_MASK)
+    {
+        Terminal_sendString("Card programming error.\r\n");
+        return false;
+    }
+
+    // Configure STM32 for 4-bit mode
+    SDMMC1->CLKCR &= ~SDMMC_CLKCR_WIDBUS;
+
+    SDMMC1->CLKCR |=
+        (SDMMC_BUS_WIDTH_4BIT << SDMMC_CLKCR_WIDBUS_Pos);
+
+    return true;
+}
+
+bool SDMMC_readBlock(uint32_t block,
+                     uint8_t *buffer)
 {
     SDMMC1->DCTRL = 0U;
 
@@ -792,15 +941,197 @@ static bool sdmmc_readBlock(uint32_t block,
     return true;
 }
 
-// Presumed functions for usage
-void SDMMC_writeString(const char *str)
+bool SDMMC_writeBlock(uint32_t block,
+                      const uint8_t *buffer)
 {
+    SDMMC1->DCTRL = 0U;
 
-    return;
-}
+    SDMMC1->ICR = SDMMC_ICR_DCRCFAILC |
+                  SDMMC_ICR_DTIMEOUTC |
+                  SDMMC_ICR_TXUNDERRC |
+                  SDMMC_ICR_DATAENDC |
+                  SDMMC_ICR_DBCKENDC;
 
-void SDMMC_readString(char *buffer, uint32_t length)
-{
+    SDMMC1->DTIMER = SDMMC_DATA_TIMEOUT_CYCLES;
+    SDMMC1->DLEN = SDMMC_BLOCK_SIZE;
 
-    return;
+    // Get address
+    uint32_t address = sdmmc_blockAddressing
+                           ? block
+                           : (block * SDMMC_BLOCK_SIZE);
+
+    // Send CMD24
+    Terminal_sendString("\n");
+    uint32_t status = sdmmc_sendCommand(
+        SD_CMD_WRITE_BLOCK,
+        address,
+        SD_RESP_SHORT);
+
+    if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+    {
+        Terminal_sendString("CMD24 failed.\r\n");
+        SDMMC1->DCTRL = 0;
+        return false;
+    }
+
+    uint32_t r1 = SDMMC1->RESP1;
+    if (r1 & SD_R1_ERROR_MASK)
+    {
+        SDMMC1->DCTRL = 0U;
+        Terminal_sendString("Card write error.\r\n");
+        return false;
+    }
+
+    // Configure and enable DPSM
+    SDMMC1->DCTRL =
+        (SDMMC_BLOCK_SIZE_EXP << SDMMC_DCTRL_DBLOCKSIZE_Pos) | SDMMC_DCTRL_DTEN;
+
+    // Write data to FIFO
+    uint32_t bytesWritten = 0U;
+    uint32_t remaining = SDMMC_DATA_POLL_LIMIT;
+
+    while (bytesWritten < SDMMC_BLOCK_SIZE)
+    {
+        status = SDMMC1->STA;
+
+        if (status & SDMMC_WRITE_ERROR_MASK)
+        {
+
+            char msg[48];
+
+            snprintf(msg, sizeof(msg),
+                     "STA: 0x%08" PRIX32 "\r\n", status);
+
+            Terminal_sendString(msg);
+
+            SDMMC1->DCTRL = 0U;
+            Terminal_sendString("Data write error.\r\n");
+            return false;
+        }
+
+        if (!(status & SDMMC_STA_TXFIFOF))
+        {
+            uint32_t word;
+
+            memcpy(&word, &buffer[bytesWritten],
+                   SDMMC_FIFO_WORD_BYTES);
+
+            SDMMC1->FIFO = word;
+
+            // Increment bytesWritten
+            bytesWritten += SDMMC_FIFO_WORD_BYTES;
+
+            // Reset software timeout
+            remaining = SDMMC_DATA_POLL_LIMIT;
+        }
+        else
+        {
+            remaining--;
+
+            if (remaining == 0U)
+            {
+                SDMMC1->DCTRL = 0U;
+                Terminal_sendString("FIFO software timeout.\r\n");
+                return false;
+            }
+        }
+    }
+
+    // Verify transfer completion
+    remaining = SDMMC_DATA_POLL_LIMIT;
+
+    while (true)
+    {
+        status = SDMMC1->STA;
+
+        if (status & SDMMC_WRITE_ERROR_MASK)
+        {
+            char msg[48];
+
+            snprintf(msg, sizeof(msg),
+                     "STA: 0x%08" PRIX32 "\r\n", status);
+
+            Terminal_sendString(msg);
+
+            // Disable DPSM, report error and return false
+            SDMMC1->DCTRL = 0U;
+            Terminal_sendString("Data transfer error in writing block.\n");
+            return false;
+        }
+
+        if ((status & SDMMC_WRITE_COMPLETE_MASK) == SDMMC_WRITE_COMPLETE_MASK)
+        {
+            break;
+        }
+        else
+        {
+            remaining--;
+
+            if (remaining == 0U)
+            {
+                SDMMC1->DCTRL = 0U;
+                Terminal_sendString("Transfer verification software timeout.\r\n");
+                return false;
+            }
+        }
+    }
+
+    // Disable DPSM and clear flags
+    SDMMC1->DCTRL = 0U;
+
+    SDMMC1->ICR = SDMMC_ICR_DATAENDC |
+                  SDMMC_ICR_DBCKENDC;
+
+    // Poll CMD13 until programming completes
+    SDMMC_delay(SD_WRITE_SETTLE_DELAY_MS);
+    for (uint32_t attempt = 0U;
+         attempt < SD_WRITE_RETRY_LIMIT;
+         attempt++)
+    {
+        status = sdmmc_sendCommand(
+            SD_CMD_SEND_STATUS,
+            ((uint32_t)sdmmc_rca << SD_R6_RCA_Pos),
+            SD_RESP_SHORT);
+
+        if (status & SDMMC_STA_CTIMEOUT)
+        {
+            Terminal_sendString("CMD13 timeout. Retrying...\r\n");
+            SDMMC_delay(SD_WRITE_RETRY_DELAY_MS);
+
+            continue;
+        }
+
+        // Check command status
+        if (!sdmmc_checkStatus(status, SD_RESP_SHORT, true))
+        {
+            Terminal_sendString("CMD13 failed.\r\n");
+            return false;
+        }
+
+        r1 = SDMMC1->RESP1;
+
+        // Check R1 error bits
+        if (r1 & SD_R1_ERROR_MASK)
+        {
+            Terminal_sendString("Card programming error.\r\n");
+            return false;
+        }
+
+        uint32_t cardState =
+            (r1 & SD_R1_STATE_MASK) >> SD_R1_STATE_Pos;
+
+        bool ready = (r1 & SD_R1_READY_FOR_DATA) != 0U;
+
+        // Check whether programming has completed
+        if (ready && cardState == SD_STATE_TRANSFER)
+        {
+            Terminal_sendString("Card programming successful.\n");
+            return true;
+        }
+
+        SDMMC_delay(SD_WRITE_RETRY_DELAY_MS);
+    }
+
+    Terminal_sendString("Card programming timeout.\r\n");
+    return false;
 }
